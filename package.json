@@ -1,0 +1,16 @@
+{
+  "name": "crosstown-hoops-server",
+  "version": "0.9.0",
+  "private": true,
+  "description": "Lobbies, join codes and packets between players for Crosstown Hoops",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
+}
