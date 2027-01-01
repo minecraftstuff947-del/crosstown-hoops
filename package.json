@@ -1,8 +1,8 @@
 {
   "name": "crosstown-hoops-server",
-  "version": "0.9.0",
+  "version": "1.9.0",
   "private": true,
-  "description": "Lobbies, join codes and packets between players for Crosstown Hoops",
+  "description": "Lobbies, join codes and packets between players for Dunk Dynasty",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

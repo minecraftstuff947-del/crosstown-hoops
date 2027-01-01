@@ -1,11 +1,14 @@
 'use strict';
-// The game server of Crosstown Hoops. It keeps the list of open lobbies, hands out join codes, and passes packets between
+// The game server of Dunk Dynasty. It keeps the list of open lobbies, hands out join codes, and passes packets between
 // the player who opened a lobby and the ones who joined it. The games themselves run on the players' own devices.
-// Everything lives in memory: a restart closes every lobby. No names, addresses or codes are written to the log.
+// Lobbies live in memory: a restart closes them. Who owns which name stands in players.js, the page for the owner in admin.js.
+// No names, ids, addresses or codes are written to the log.
 
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const players = require('./players');
+const admin = require('./admin');
 
 const PORT = Number(process.env.PORT) || 10000;
 const PROTOCOL = 1;                     // goes up when the messages below change; the game checks it too
@@ -19,6 +22,7 @@ const MAX = {
   text: 1200,                           // characters in one request
   helloMs: 10000,                       // time to say who you are
   graceMs: 12000,                       // a place stays free this long after a lost connection
+  namesPerHour: 8,                      // new or changed names from one address
   joinsPerMinute: 20,                   // tries from one address, so nobody can guess codes
   behind: 12 * 1024,                    // more than this waiting for somebody: old positions are left out
   stuck: 256 * 1024                     // more than this: the connection is given up
@@ -66,10 +70,15 @@ function cleanCard(line) {
 
 const server = http.createServer((req, res) => {
   const path = (req.url || '/').split('?')[0];
+  if (path === '/admin' || path.startsWith('/admin/')) {
+    admin.handle(req, res, path, addressOf(req), () => new Set([...wss.clients].filter(c => c.ok && c.player).map(c => c.player.id)), changed)
+      .catch(e => { console.error('the page for the owner:', e && e.message); if (!res.headersSent) { res.writeHead(400); } res.end(); });
+    return;
+  }
   if ((req.method !== 'GET' && req.method !== 'HEAD') || (path !== '/' && path !== '/health')) { res.writeHead(404); res.end(); return; }
-  let players = 0;
-  for (const c of wss.clients) if (c.ok) players++;
-  const body = JSON.stringify({ game: 'crosstown-hoops', protocol: PROTOCOL, players, lobbies: lobbies.size });
+  let here = 0;
+  for (const c of wss.clients) if (c.ok) here++;
+  const body = JSON.stringify({ game: 'crosstown-hoops', protocol: PROTOCOL, players: here, lobbies: lobbies.size });
   res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
   res.end(req.method === 'HEAD' ? undefined : body);
 });
@@ -87,8 +96,9 @@ function addressOf(req) {
 
 function home(address) {
   let h = homes.get(address);
-  if (!h) homes.set(address, h = { open: 0, joins: 0, since: Date.now() });
+  if (!h) homes.set(address, h = { open: 0, joins: 0, since: Date.now(), names: 0, hour: Date.now() });
   if (Date.now() - h.since > 60000) { h.since = Date.now(); h.joins = 0; }
+  if (Date.now() - h.hour > 3600000) { h.hour = Date.now(); h.names = 0; }
   return h;
 }
 
@@ -106,7 +116,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 function welcome(ws) {
-  ws.ok = false; ws.alive = true; ws.lobby = null; ws.id = -1; ws.version = '';
+  ws.ok = false; ws.alive = true; ws.lobby = null; ws.id = -1; ws.version = ''; ws.player = null; ws.knows = false; ws.seed = null;
   ws.count = 0; ws.bytes = 0; ws.since = Date.now(); ws.listed = 0;
   ws.late = setTimeout(() => { if (!ws.ok) ws.close(1008); }, MAX.helloMs);
   ws.on('pong', () => { ws.alive = true; });
@@ -119,7 +129,7 @@ function welcome(ws) {
   ws.on('close', () => {
     clearTimeout(ws.late);
     const h = homes.get(ws.address);
-    if (h) { h.open--; if (h.open <= 0 && Date.now() - h.since > 60000) homes.delete(ws.address); }
+    if (h) { h.open--; if (h.open <= 0 && Date.now() - h.hour > 3600000) homes.delete(ws.address); }
     lost(ws);
   });
 }
@@ -174,16 +184,67 @@ function request(ws, data) {
     if (m.p !== PROTOCOL) { say(ws, { t: 'no', why: 'protocol' }); return ws.close(1000); }
     ws.ok = true; ws.version = word(m.v, 12);
     clearTimeout(ws.late);
-    return say(ws, { t: 'hello' });
+    ws.knows = m.a === 1;                                   // a game from V1.9 on, which has names of its own
+    if (!ws.knows) return say(ws, { t: 'hello' });
+    ws.seed = typeof m.key === 'string' ? m.key : null;
+    return settled().then(() => {
+      if (ws.readyState !== 1) return;
+      if (players.state.broken) return say(ws, { t: 'hello', acc: 0 });
+      ws.player = players.find(ws.seed);
+      say(ws, { t: 'hello', acc: 1, ...(ws.player ? { name: ws.player.name, gifts: ws.player.gifts } : {}) });
+    });
   }
   switch (m.t) {
+    case 'name': return name(ws, m);
     case 'list': return list(ws);
     case 'open': return open(ws, m);
-    case 'card': if (ws.lobby && ws.id === 0) { const c = cleanCard(m.card); if (c) { ws.lobby.card = c; ws.lobby.seats = seats(c); } } return;
+    case 'card': if (ws.lobby && ws.id === 0) { const c = signed(ws, cleanCard(m.card)); if (c) { ws.lobby.card = c; ws.lobby.seats = seats(c); } } return;
     case 'join': return join(ws, m);
     case 'back': return back(ws, m);
     case 'drop': if (ws.lobby && ws.id === 0) out(ws.lobby, m.id, true); return;
     case 'leave': return leave(ws);
+  }
+}
+
+/** The list of players comes from GitHub when the server starts. Until then everybody waits a moment. */
+function settled() { return new Promise(ok => { const look = () => players.state.ready ? ok() : setTimeout(look, 150); look(); }); }
+
+/** A new player, or another name for an old one. */
+function name(ws, m) {
+  if (!ws.knows || ws.lobby || players.state.broken || !players.state.ready) return;
+  const want = String(m.name).trim(), h = home(ws.address);
+  if (cleanName(want) !== want) return say(ws, { t: 'name', why: 'letters' });
+  if (ws.player && ws.player.name === want) return say(ws, { t: 'name', name: want, gifts: ws.player.gifts });
+  if (h.names >= MAX.namesPerHour) return say(ws, { t: 'name', why: 'slow' });
+  const r = players.claim(want, ws.player, ws.seed);
+  if (r.why) return say(ws, { t: 'name', why: r.why });
+  h.names++;
+  ws.player = r.player; if (r.key) ws.seed = r.key;
+  say(ws, { t: 'name', name: r.player.name, gifts: r.player.gifts, ...(r.key ? { key: r.key } : {}) });
+}
+
+/** On the card of a lobby stands the name that belongs to whoever opened it, whatever their game wrote there. */
+function signed(ws, card) {
+  if (!card) return card;
+  const p = card.split('\n');
+  if (ws.player) p[2] = p[3] = ws.player.name;
+  else if (players.named(p[3])) p[2] = p[3] = 'Player';        // an older game under a name that is somebody's
+  return p.join('\n');
+}
+
+/** Everybody in a lobby hears from the server who the others are, so nobody can come in under another name or with things they never got. */
+function roster(lobby) {
+  const who = [lobby.host, ...lobby.guests.values()].filter(p => p.player).map(p => ({ name: p.player.name, gifts: p.player.gifts }));
+  for (const p of [lobby.host, ...lobby.guests.values()]) if (p.ws && p.ws.knows) say(p.ws, { t: 'who', who });
+}
+
+/** The owner gave somebody something or took it back. */
+function changed(player, removed) {
+  for (const ws of wss.clients) {
+    if (ws.player !== player) continue;
+    if (removed) { ws.close(1000); continue; }
+    say(ws, { t: 'gifts', gifts: player.gifts });
+    if (ws.lobby) roster(ws.lobby);
   }
 }
 
@@ -200,17 +261,22 @@ function list(ws) {
 
 function open(ws, m) {
   if (ws.lobby) return;
-  const card = cleanCard(m.card);
+  if (nameless(ws)) return say(ws, { t: 'no', why: 'name' });
+  const card = signed(ws, cleanCard(m.card));
   if (!card) return say(ws, { t: 'no', why: 'card' });
   if (lobbies.size >= MAX.lobbies) return say(ws, { t: 'no', why: 'busy' });
-  const lobby = { code: newCode(), card, seats: seats(card), listed: m.listed === true, version: ws.version, host: { ws, key: newKey() }, guests: new Map(), next: 1 };
+  const lobby = { code: newCode(), card, seats: seats(card), listed: m.listed === true, version: ws.version, host: { ws, key: newKey(), player: ws.player }, guests: new Map(), next: 1 };
   lobbies.set(lobby.code, lobby);
   ws.lobby = lobby; ws.id = 0;
   say(ws, { t: 'opened', code: lobby.code, key: lobby.host.key });
+  roster(lobby);
 }
+/** Without a name of your own you can look, but not play. */
+function nameless(ws) { return ws.knows && !players.state.broken && !ws.player; }
 
 function join(ws, m) {
   if (ws.lobby) return;
+  if (nameless(ws)) return say(ws, { t: 'no', why: 'name' });
   const h = home(ws.address);
   if (++h.joins > MAX.joinsPerMinute) return say(ws, { t: 'no', why: 'slow' });
   const lobby = lobbies.get(word(m.code, 12).toUpperCase());
@@ -220,11 +286,13 @@ function join(ws, m) {
   let id = lobby.next;
   while (lobby.guests.has(id)) id = id % 250 + 1;
   lobby.next = id % 250 + 1;
-  const place = { ws, key: newKey(), timer: null };
+  const place = { ws, key: newKey(), timer: null, player: ws.player };
   lobby.guests.set(id, place);
   ws.lobby = lobby; ws.id = id;
   say(ws, { t: 'joined', id, key: place.key });
-  say(lobby.host.ws, { t: 'in', id });
+  // the host learns who it is before the first word from them
+  say(lobby.host.ws, { t: 'in', id, ...(ws.player ? { name: ws.player.name, gifts: ws.player.gifts } : {}) });
+  roster(lobby);
 }
 
 /** Somebody whose connection broke takes their place again. */
@@ -237,7 +305,9 @@ function back(ws, m) {
   clearTimeout(place.timer); place.timer = null;
   place.ws = ws; ws.lobby = lobby; ws.id = m.id;
   if (old && old !== ws) { old.lobby = null; old.terminate(); }
+  if (place.player) ws.player = place.player;
   say(ws, { t: 'back' });
+  roster(lobby);
 }
 function same(a, b) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); }
 
@@ -280,7 +350,7 @@ function end(lobby) {
 // a connection that died without a word would otherwise stay for ever
 setInterval(() => {
   for (const ws of wss.clients) { if (!ws.alive) { ws.terminate(); continue; } ws.alive = false; ws.ping(); }
-  for (const [a, h] of homes) if (h.open <= 0 && Date.now() - h.since > 60000) homes.delete(a);
+  for (const [a, h] of homes) if (h.open <= 0 && Date.now() - h.hour > 3600000) homes.delete(a);
 }, 15000).unref();
 
 setInterval(() => { if (wss.clients.size > 0) console.log(`connections ${wss.clients.size}, lobbies ${lobbies.size}, sent ${(sentBytes / 1048576).toFixed(1)} MB since the start`); }, 600000).unref();
@@ -292,9 +362,12 @@ function stop() {
   stopping = true;
   for (const ws of wss.clients) { say(ws, { t: 'bye' }); ws.close(1001); }
   server.close();
-  setTimeout(() => process.exit(0), 1500);
+  const end_ = () => process.exit(0);
+  players.stop().then(() => setTimeout(end_, 300), end_);
+  setTimeout(end_, 20000);
 }
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 
-server.listen(PORT, '0.0.0.0', () => console.log('Crosstown Hoops server is up on port ' + PORT));
+players.start();
+server.listen(PORT, '0.0.0.0', () => console.log('Dunk Dynasty server is up on port ' + PORT));
