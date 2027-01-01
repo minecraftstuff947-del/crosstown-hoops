@@ -12,6 +12,8 @@ const sessions = new Map();                                   // token -> { unti
 const tries = new Map();                                      // address -> { n, since }
 let all = { n: 0, since: 0 };
 const names = new Map(goods.map(g => [g.id, g.name]));
+const only = new Set(goods.filter(g => g.only).map(g => g.id));
+const the = item => { const n = names.get(item) || 'thing'; return /^The /.test(n) ? n : 'the ' + n; };
 
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const same = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(a).digest(), crypto.createHash('sha256').update(b).digest());
@@ -59,9 +61,9 @@ function home(s, query, online) {
   const groups = [...new Set(goods.map(g => g.kind))], st = players.state;
   return page('Dunk Dynasty players', `<h1>Dunk Dynasty players</h1><p>${players.all().length} names, ${online.size} playing online right now. Only you see this page and the ids on it.</p>
 ${st.trouble ? `<div class="box bad">${esc(st.trouble)}</div>` : ''}${said ? `<div class="box ${bad ? 'bad' : 'good'}">${esc(said)}</div>` : ''}
-<div class="box"><b>Give something</b><form class="row" method="post" action="/admin/give" style="margin-top:10px">${f}<input name="name" placeholder="Username" maxlength="14" required autocomplete="off"><select name="item" required>${groups.map(k => `<optgroup label="${esc(k)}">${goods.filter(g => g.kind === k).map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('')}</optgroup>`).join('')}</select><button>Give</button></form><p>They have it the next time their game reaches the server, or at once when they are online.</p></div>
+<div class="box"><b>Give something</b><form class="row" method="post" action="/admin/give" style="margin-top:10px">${f}<input name="name" placeholder="Username" maxlength="14" required autocomplete="off"><select name="item" required>${groups.map(k => `<optgroup label="${esc(k)}">${goods.filter(g => g.kind === k).map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('')}</optgroup>`).join('')}</select><button>Give</button></form><p>The Grim Reaper is yours: type your own username. Only one player can have it. Everything else can go to as many as you like. They have it the next time their game reaches the server, or at once when they are online.</p></div>
 <div class="box wide"><form class="row" method="get" action="/admin"><input name="find" placeholder="Find a name or an id" value="${esc(find)}"><button class="quiet">Find</button></form>
-<table><tr><th>Name</th><th>Id</th><th>Since</th><th>Given by you</th><th></th></tr>${some.map(p => `<tr><td><b>${esc(p.name)}</b>${online.has(p.id) ? ' <span class="on">online</span>' : ''}</td><td><code>${esc(p.id)}</code></td><td>${new Date(p.made).toISOString().slice(0, 10)}</td><td class="tags">${p.gifts.map(g => `<form method="post" action="/admin/take">${f}<input type="hidden" name="id" value="${esc(p.id)}"><input type="hidden" name="item" value="${g}"><button class="quiet" title="Take it back">${esc(names.get(g) || 'Thing ' + g)} &times;</button></form>`).join('')}</td>
+<table><tr><th>Name</th><th>Id</th><th>Since</th><th>Given by you</th><th></th></tr>${some.map(p => `<tr><td><b>${esc(p.name)}</b>${online.has(p.id) ? ' <span class="on">online</span>' : ''}</td><td><code>${esc(p.id)}</code></td><td>${new Date(p.made).toISOString().slice(0, 10)}</td><td class="tags">${p.gifts.filter(g => names.has(g)).map(g => `<form method="post" action="/admin/take">${f}<input type="hidden" name="id" value="${esc(p.id)}"><input type="hidden" name="item" value="${g}"><button class="quiet" title="Take it back">${esc(names.get(g))} &times;</button></form>`).join('')}</td>
 <td><details><summary>More</summary><form method="post" action="/admin/move">${f}<input type="hidden" name="id" value="${esc(p.id)}"><button class="quiet">Let a new device take this name</button></form><form method="post" action="/admin/remove">${f}<input type="hidden" name="id" value="${esc(p.id)}"><button class="quiet">Remove the player and free the name</button></form></details></td></tr>`).join('')}</table>${list.length > some.length ? '<p>The first 200. Use the search for the others.</p>' : ''}${list.length ? '' : '<p>Nobody yet.</p>'}</div>
 <form method="post" action="/admin/out">${f}<button class="quiet">Sign out</button></form>`);
 }
@@ -89,14 +91,17 @@ async function handle(req, res, path, address, online, changed) {
   const item = Number(form.get('item'));
   if (path === '/admin/give') {
     const p = players.named(form.get('name') || '');
-    if (!p) return say('There is no player with the name ' + (form.get('name') || '') + ' yet. They have to open the game with V1.9 once.', true);
+    if (!p) return say('There is no player with the name ' + (form.get('name') || '') + ' yet. They have to open the game with V1.9 or newer once.', true);
     if (!names.has(item)) return say('The shop does not know that.', true);
+    // there is only one of some things, like The Grim Reaper: it moves from whoever had it
+    const before = only.has(item) ? players.all().filter(q => q !== p && q.gifts.includes(item)) : [];
+    for (const q of before) { players.take(q, item); changed(q); }
     players.give(p, item); changed(p);
-    return say(p.name + ' has the ' + names.get(item) + ' now.');
+    return say(p.name + ' has ' + the(item) + ' now' + (before.length ? ', and ' + before.map(q => q.name).join(', ') + ' no longer has it.' : '.'));
   }
   const p = players.get(form.get('id') || '');
   if (!p) return say('That player is gone.', true);
-  if (path === '/admin/take') { players.take(p, item); changed(p); return say(p.name + ' no longer has the ' + (names.get(item) || 'thing') + '.'); }
+  if (path === '/admin/take') { players.take(p, item); changed(p); return say(p.name + ' no longer has ' + the(item) + '.'); }
   if (path === '/admin/move') { players.letMove(p); return say('The next device that types the name ' + p.name + ' within a day gets it, with everything you gave.'); }
   if (path === '/admin/remove') { players.remove(p); changed(p, true); return say(p.name + ' is removed, and the name is free.'); }
   return send(res, 404, page('Not here', '<h1>Not here</h1>'));
